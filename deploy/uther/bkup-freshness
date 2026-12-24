@@ -37,10 +37,13 @@
 #               first ssh swallow the remaining source and execution stopped
 #               silently with no output and no log lines.
 #   2026-09-02  Publish structured per-source state as JSON for ha-metrics.
+#   2026-12-23  krizzy is a laptop and is often shut down, so it gets its own
+#               limit (KRIZZY_MAXAGE_HOURS). Every other source stays at 26h.
 
 set -uo pipefail
 
 MAXAGE_HOURS=26                   # daily sources: healthy 7-8h, one miss 31h
+KRIZZY_MAXAGE_HOURS=168           # laptop, often off: warn after 7 days
 DROP_PCT=60                       # alert if current < DROP_PCT% of high-water mark
 STATE_DIR="/var/lib/bkup-freshness"
 HA_DIR="/var/lib/ha-metrics"      # ha-metrics globs *.json here; hamon must read it
@@ -59,6 +62,13 @@ path_for() {
     gussy)  echo "$BASE/jgordon/gussy" ;;
     krizzy) echo "$BASE/christy/Krizzybkup" ;;
     gdrive) echo "$BASE/jgordon/GburgClone" ;;
+  esac
+}
+
+limit_for() {
+  case "$1" in
+    krizzy) echo "$KRIZZY_MAXAGE_HOURS" ;;
+    *)      echo "$MAXAGE_HOURS" ;;
   esac
 }
 
@@ -139,9 +149,10 @@ for h in $HOSTS; do
   fi
 
   age_h=$(( (NOW - then_ts) / 3600 ))
-  if [ "$age_h" -gt "$MAXAGE_HOURS" ]; then
+  limit_h=$(limit_for "$h")
+  if [ "$age_h" -gt "$limit_h" ]; then
     record "$h" STALE "$age_h" null \
-      "$h: STALE - last completed ${age_h}h ago, limit ${MAXAGE_HOURS}h ($ts_line)"
+      "$h: STALE - last completed ${age_h}h ago, limit ${limit_h}h ($ts_line)"
     continue
   fi
 

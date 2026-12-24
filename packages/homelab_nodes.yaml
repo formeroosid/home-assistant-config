@@ -90,8 +90,14 @@ template:
         unit_of_measurement: "h"
         state_class: measurement
         state: >-
-          {% set s = state_attr('sensor.whitey_metrics','sentinels') %}
-          {{ (s | map(attribute='age_hours') | max) if s else 'unknown' }}
+          {# Krizzy is a laptop and often off, so it counts only after 7 days #}
+          {% set ns = namespace(ages=[]) %}
+          {% for s in state_attr('sensor.whitey_metrics','sentinels') or [] %}
+            {% if s.source != 'Krizzybkup' or s.age_hours | int(0) > 168 %}
+              {% set ns.ages = ns.ages + [s.age_hours | int(0)] %}
+            {% endif %}
+          {% endfor %}
+          {{ (ns.ages | max) if ns.ages else 'unknown' }}
         attributes:
           detail: "{{ state_attr('sensor.whitey_metrics','sentinels') }}"
 
