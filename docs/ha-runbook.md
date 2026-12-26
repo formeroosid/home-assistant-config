@@ -1,6 +1,6 @@
 # Home Assistant Runbook — Swamp Castle
 
-Last updated: 2026-11-04 Maintainer: Jamie Gordon Primary node: **whitey** (192.168.86.101)
+Last updated: 2026-12-25 Maintainer: Jamie Gordon Primary node: **whitey** (192.168.86.101)
 
 ---
 
@@ -248,9 +248,9 @@ Lumpy's rsnapshot job is the largest backup in the house — roughly 9.1 TB of m
 | Retention | `retain daily 7`, `retain weekly 4` |
 | Log | `/var/log/rsnapshot-lumpy.log` |
 | Lockfile | `/var/run/rsnapshot-lumpy.pid` |
-| Schedule | daily at 00:00, 08:00, 16:00; weekly Sunday 04:00 |
+| Schedule | daily at 00:00; weekly Sunday 18:00 (since 2026-12-23) |
 
-A daily run takes 60–70 minutes.
+A daily run took 60–70 minutes when this section was written. The three runs from 2026-12-23 to 2026-12-25 took between 4 h 36 min and 5 h 52 min, and runs on 2026-12-21 and 2026-12-22 took up to 8 h. The cause of the increase has not been established. Runs that long overlapped the old 8-hourly schedule, so daily runs were reduced to one at midnight and weekly moved to Sunday evening. A run still active at 06:00 is normal. Do not upgrade or reboot lumpy or whitey while `ps -C rsnapshot` on lumpy shows a process.
 
 ### Storage topology on whitey
 
@@ -345,14 +345,18 @@ Split deliberately, because the two levels age differently:
 
 | Condition | Threshold |
 | :---- | :---- |
-| daily snapshot age | \> 14 h |
-| **weekly snapshot age** | **\> 288 h (12 days)** |
+| daily snapshot age | \> 30 h (guidance only) |
+| **weekly snapshot age** | **\> 360 h (15 days)** (guidance only) |
 | snapshot count below `retain` | `short: true` |
 | Volume usage | ≥ 85% |
 
-> **Why weekly gets 12 days:** a weekly snapshot is a *promoted daily*, so its mtime is inherited and legitimately reads 6–9 days old. A 7-day threshold would alert every single week. Currently 158 h (6.6 d) — normal.
+> **Why weekly gets 15 days:** a weekly snapshot is a *promoted daily*, so it inherits that daily's mtime. With one daily run a day and `retain daily 7`, the snapshot promoted on Sunday at 18:00 is already about 6.5 days old, and it reaches about 13.5 days before the next promotion. The earlier 12-day limit suited three runs a day and would now flag a healthy weekly.
 
-Hard alerts, any of which mean something is actually broken: `!mounted || stalled`, `root_local`, `no_create_root != 1`, `lock_present && !lock_alive`, `log_errors > 0`, `last_run_rc > 0`, `!list_ok`.
+> **Why daily gets 30 h:** the newest daily is stamped when its run finishes, so on a once-a-day schedule its age climbs to roughly 24–28 h before the next run completes. The earlier 14 h limit would now be exceeded every evening.
+
+> **The two age limits are not enforced.** As of 2026-12-25 the dashboard card shows snapshot ages but does not include them in its Healthy/Problem verdict, so a backup that simply stops running does not turn the card to Problem.
+
+Hard alerts, any of which mean something is actually broken: `!mounted || stalled`, `root_local`, `no_create_root != 1`, `lock_present && !lock_alive`, `log_errors > 0`, `last_run_rc > 0`, `!list_ok`. Since 2026-12-25 `last_run_rc` is the wrapper's interpreted result, not always rsnapshot's raw exit code; see *Exit code 2 and vanished files* below.
 
 ### The `no_create_root` trap
 
@@ -388,24 +392,25 @@ The record is `/var/lib/ha-metrics/rsnapshot-lastrun`, mode 644, written atomica
 ```
 level=daily
 rc=0
+rsnapshot_rc=0
 started=1787327305
 duration=3900
 finished=1787331205
 config=/etc/rsnapshot-lumpy.conf
 ```
 
-`finished` and `config` are for humans; the collector ignores unknown keys.
+`rsnapshot_rc` (rsnapshot's raw exit code, added 2026-12-25), `finished` and `config` are for humans; the collector ignores unknown keys.
 
 The wrapper **refuses to write a record** on bad invocation — exit 64 for missing arguments, exit 66 for an unreadable config — because a wrapper that reports a run that never happened is worse than no wrapper at all. Both paths are hand-tested.
 
 Root crontab on lumpy (`MAILTO=jamie@jamiegordon.net` already set):
 
 ```
-0 0,8,16 * * *   /usr/local/sbin/ha-rsnapshot-run /etc/rsnapshot-lumpy.conf daily
-0 4 * * 0        /usr/local/sbin/ha-rsnapshot-run /etc/rsnapshot-lumpy.conf weekly
+0 0 * * *        /usr/local/sbin/ha-rsnapshot-run /etc/rsnapshot-lumpy.conf daily
+0 18 * * 0       /usr/local/sbin/ha-rsnapshot-run /etc/rsnapshot-lumpy.conf weekly
 ```
 
-The argument order was chosen to match the existing crontab, so the switch was a single in-place substitution with the schedules untouched.
+The argument order was chosen to match the existing crontab, so the switch was a single in-place substitution with the schedules untouched. The schedules themselves changed on 2026-12-23, from daily at 00:00, 08:00 and 16:00 and weekly on Sunday at 04:00. The previous crontab is saved on lumpy as `~jgordon/root-crontab.bak-20261223`.
 
 > **Sequence matters.** Create and hand-test the wrapper **before** repointing cron at it. An earlier attempt edited the crontab to call a script that did not exist yet, 13 minutes before the 08:00 run. Caught and reverted, but that is how a backup silently stops.
 
@@ -420,7 +425,33 @@ sudo rm -f /var/lib/ha-metrics/rsnapshot-lastrun
 sudo /usr/local/sbin/ha-rsnapshot-state /etc/rsnapshot-lumpy.conf
 ```
 
-> **Open question: rsnapshot exit code 2\.** rsnapshot returns 2 for *warnings* — including the routine rsync code 24 `file(s) vanished`, which happens on any live media tree. The card currently alerts on `last_run_rc > 0`, which would therefore fire on healthy runs. Once a real run has reported its code, treat 2 as a warning and reserve the hard alert for 1 and anything above 2\. The `log_errors` parser already makes this distinction; the run alert does not yet.
+### Exit code 2 and vanished files
+
+rsnapshot returns 2 for *any* warning. That covers the routine rsync code 24 (files vanished during the copy, which happens on a live media tree) but also code 23 (partial transfer), which can mean permission or I/O errors. Treating every 2 as healthy would hide the second case.
+
+Since 2026-12-25 the wrapper reads only the log lines written by its own run and decides as follows:
+
+| rsnapshot exit | Log for this run | Recorded `rc` | Recorded `rsnapshot_rc` |
+| :---- | :---- | :---- | :---- |
+| 0 | any | 0 | 0 |
+| 2 | code 24 is the only warning | 0 | 2 |
+| 2 | anything else, or no readable log | 2 | 2 |
+| other | any | unchanged | same as `rc` |
+
+The wrapper still *exits* with rsnapshot's own code. To see whether the last run had vanished files, compare the two values:
+
+```shell
+grep rc= /var/lib/ha-metrics/rsnapshot-lastrun
+sudo grep 'has vanished' /var/log/rsnapshot-lumpy.log | tail
+```
+
+What prompted this: the run on 2026-12-25 finished at 04:36 with exit 2 after 62 Frigate clips and 2 camera folders from 2026-12-22 were deleted while `/data` was being copied. The backup was good, but the card showed Problem. That run's record was corrected by hand, so it has no `rsnapshot_rc` line.
+
+The logic was tested with simulated runs (vanished files only, partial transfer, both together, permission error, unexplained warning, clean run, hard error). The previous wrapper is saved on lumpy as `~jgordon/ha-rsnapshot-run.bak-20261225`. To roll back:
+
+```shell
+sudo install -o root -g root -m 755 ~jgordon/ha-rsnapshot-run.bak-20261225 /usr/local/sbin/ha-rsnapshot-run
+```
 
 ---
 
@@ -693,6 +724,22 @@ That is not theoretical. Larry's 01:00 run failed on **2026-09-02**; the 09:00 c
 
 > Choosing the threshold is choosing how long a failure may stay silent. It must sit between the healthy age and the healthy age plus one interval — not at a round number.
 
+### Krizzy's 7-day limit
+
+Krizzy is a laptop and is often shut down, so its backup is optional on any given night. Since 2026-12-23 it has its own limit:
+
+| Setting in `bkup-freshness` | Applies to | Limit |
+| :---- | :---- | :---- |
+| `MAXAGE_HOURS=26` | larry, gussy, gdrive | one missed night |
+| `KRIZZY_MAXAGE_HOURS=168` | krizzy | 7 days |
+
+The warning comes from the first 09:00 check after krizzy's last backup passes 168 h. The same limit is set in two places on whitey, and all three must change together:
+
+- `packages/homelab_nodes.yaml`: **Oldest Backup Age** ignores `Krizzybkup` until it passes 168 h.
+- The dashboard's backup table: `Krizzybkup` is marked STALE after 168 h, every other source after 30 h.
+
+Rollback copies from that change: `~jgordon/bkup-freshness.bak-20261223` on uther and `~jgordon/homelab_nodes.yaml.bak-20261223` on whitey.
+
 ### What triggered the failure
 
 Whitey's ED25519 host key was regenerated around **2026-09-01** (rebuild during the storage migration). Larry's `known_hosts` still held the old key, so the next scheduled `larry_bkup.sh` hit `REMOTE HOST IDENTIFICATION HAS CHANGED`. Because the script uses `BatchMode=yes`, rsync did not prompt — it died instantly. One night lost.
@@ -739,7 +786,16 @@ cat /var/lib/bkup-freshness/last_run
 systemctl list-timers bkup-freshness.timer --no-pager
 ```
 
-To exercise the alert without waiting for a real failure, run with a deliberately tiny threshold: `sudo MAXAGE_HOURS=1 /usr/local/sbin/bkup-freshness`. Expect three or four STALE lines, exit 1, and mail.
+To exercise the alert without waiting for a real failure, run a temporary copy with a tiny threshold. Setting `MAXAGE_HOURS` on the command line has no effect, because the script assigns its own value.
+
+```shell
+sed 's/^MAXAGE_HOURS=[0-9]*/MAXAGE_HOURS=1/' /usr/local/sbin/bkup-freshness > /tmp/bkup-freshness-test
+sudo bash /tmp/bkup-freshness-test; echo "EXIT=$?"
+rm -f /tmp/bkup-freshness-test
+sudo /usr/local/sbin/bkup-freshness; echo "EXIT=$?"
+```
+
+Expect STALE lines for larry, gussy and gdrive, exit 1, and mail. Krizzy keeps its 168 h limit. The last command replaces the test result that Home Assistant would otherwise show.
 
 > **Do not test by piping a stream into `bash`.** `ssh` inherits stdin and swallows the rest of the script, so the run ends after the first remote command with **no output and nothing in the journal** — it looks like the script did nothing. Fixed permanently with `ssh -n`, but the trap applies to any script that pipes into a shell. Write to a temp file and run it.
 
@@ -1225,7 +1281,8 @@ As of 2026-08-20 this returns only `MAIL_TO`, `MAIL_FROM`, and `RELAY_HOST=jgord
 | `sudo: cannot execute ...: Permission denied (os error 13)` on a root-owned script | File was mode 644 — **no** execute bit. Root can read and write anything, but it will only execute a file if at least one execute bit is set. | `chmod 755` |
 | Unfamiliar sudo error wording on whitey | Ubuntu 26.04 ships the Rust `sudo-rs` implementation, which reports errno differently (`os error 13`) than classic sudo | Cosmetic only; expect message text not to match older habits |
 | `.cache/` brand icons and `.ha_run.lock` committed | Not in the initial `.gitignore` | Add `.cache/`, `*.lock`, `.ha_run.lock`; `git rm -r --cached` to untrack without deleting |
-| Missing weekly snapshot — gap from Jul 17 to Jul 31 | **Lock collision.** Weekly ran Sunday 23:30 while the 00:00 daily was still going; a daily takes 60–70 min. Log: `ERROR: Lockfile /var/run/rsnapshot-lumpy.pid exists and so does its process` | Moved weekly to **Sunday 04:00**, clear of all three daily runs |
+| Missing weekly snapshot — gap from Jul 17 to Jul 31 | **Lock collision.** Weekly ran Sunday 23:30 while the 00:00 daily was still going; a daily takes 60–70 min. Log: `ERROR: Lockfile /var/run/rsnapshot-lumpy.pid exists and so does its process` | Moved weekly to **Sunday 04:00**, clear of all three daily runs. Moved again on 2026-12-23 to **Sunday 18:00**, with daily reduced to 00:00 only, because daily runs had grown to several hours (§4a) |
+| Lumpy rsnapshot card showed Problem, `last run exited 2`, after a good backup (2026-12-25) | Frigate footage was deleted during the copy, so rsync returned code 24 and rsnapshot turned it into exit 2. The card alerts on any nonzero `last_run_rc` | `ha-rsnapshot-run` records 0 when code 24 is the only warning and keeps the raw code as `rsnapshot_rc`. Partial transfers (code 23) still alert. See §4a |
 | `no_create_root 0` with an NFS snapshot root | If whitey or NFS is down, rsnapshot **creates** the root on lumpy's local disk and writes \~8.5 TB into 97.9 GB. Nearly fired 2026-07-27. | Set `no_create_root 1`. See §4a |
 | Confusion over whether `/mnt/backup` was whitey's `/srv/media` | The `df` sizes matched, and this was **not** a coincidence — `/srv/MediaBkup` is a bind mount of the subdirectory `/srv/media/MediaBkup`, so it sits on the same 17 TB volume. A client's `df` over NFS reports the whole underlying filesystem. An earlier note in this runbook called it a coincidence; that was wrong. | See the storage topology in §4a. Whitey runs no rsnapshot of its own, so the feared `.sync` path collision never existed. **Use `stat -c '%d %i'` to tell a bind mount of a subdirectory from a second mount of the whole filesystem — same device, different inode means bind.** |
 | A `hard` NFS mount can hang the collector | `df` on `/mnt/backup` blocks indefinitely when whitey is down → lumpy's sensor hits `command_timeout: 20` → total loss of lumpy visibility precisely when it is needed most | Wrapped `df` in `timeout 8` in `ha-metrics` on **all four** hosts |
@@ -1267,7 +1324,7 @@ As of 2026-08-20 this returns only `MAIL_TO`, `MAIL_FROM`, and `RELAY_HOST=jgord
 ## 10\. Open items
 
 1. **~~Verify the first auto-commit run.~~** Done; superseded by items 18 and 30.  
-2. **Confirm the first wrapped run** (16:00, 2026-08-21) populates `last_run_rc`, `last_run_seconds`, and `last_run_age_hours` with real values, then decide how the card should treat **rc 2** — see the exit-code note in §4a.  
+2. **~~Confirm the first wrapped run and decide how to treat rc 2.~~** Done 2026-12-25: the `last_run_*` fields carry real values, and the wrapper separates vanished files from other warnings (§4a). Remaining: confirm the first live code 24 run under the new wrapper records `rc=0` and `rsnapshot_rc=2`.  
 3. **~~Verify `rsync_long_args` are actually applied.~~** Resolved in October: `--relative` removed and `--bwlimit=20480` added (§4a). Original note: The config specifies `--delete --numeric-ids --relative --delete-excluded`, but the log shows only `-a --delete`. Either the log is abbreviating or the directive is being ignored — `--relative` in particular changes the on-disk layout.  
 4. **~~Fix the auto-commit subject-line truncation.~~** Done 2026-11-04: subject carries a count, the body lists every file.  
 5. **Notifications — partly done.** Working: Frigate iPhone alerts (§4d), node-offline iPhone alert (`Homelab - Node offline iPhone alert`, verified by shutting down larry), backup persistent notifications (§4e), config-Git alert (§6a). Still to build: stale backup push, degraded RAID, stopped container, filesystem over 85%. Original note: The Attention card logic should become automations that push on node-unreachable (10+ min), stale backup, degraded RAID, stopped container, and filesystem over 85%. Local push via the companion app works without internet.  

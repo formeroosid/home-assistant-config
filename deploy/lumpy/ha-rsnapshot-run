@@ -25,16 +25,32 @@ fi
 
 mkdir -p "$RUNDIR" || exit 1
 
+LOGF=$(awk '$1=="logfile"{print $2; exit}' "$CONF")
+LOGPOS=$(stat -c %s "$LOGF" 2>/dev/null || echo 0)
 STARTED=$(date +%s)
 ionice -c2 -n7 nice -n 19 rsnapshot -c "$CONF" "$LEVEL"
 RC=$?
 ENDED=$(date +%s)
 DURATION=$(( ENDED - STARTED ))
 
+# rsnapshot exits 2 for any warning. Record 0 only when this run's sole
+# warning is rsync code 24 (source files deleted during the copy).
+REC=$RC
+if [ "$RC" -eq 2 ]; then
+  RUNLOG=$(tail -c "+$(( LOGPOS + 1 ))" "$LOGF" 2>/dev/null | grep -av ' has vanished: ')
+  if printf '%s\n' "$RUNLOG" | grep -q 'rsync warning: .*(code 24)' &&
+     ! printf '%s\n' "$RUNLOG" |
+       grep -v -e 'rsync warning: .*(code 24)' -e 'WARNING: .* completed, but with some warnings$' |
+       grep -Eq 'ERROR|WARNING|rsync: |rsync (error|warning):'; then
+    REC=0
+  fi
+fi
+
 tmp=$(mktemp "$RUNDIR/.lastrun.XXXXXX") || exit 1
 {
   echo "level=$LEVEL"
-  echo "rc=$RC"
+  echo "rc=$REC"
+  echo "rsnapshot_rc=$RC"
   echo "started=$STARTED"
   echo "duration=$DURATION"
   echo "finished=$ENDED"
