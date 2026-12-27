@@ -5,3 +5,4 @@
 /jellyfin/transcodes/
 /jellyfin/config/data/subtitles/
 /VarData/beets/incoming/
+/jellyfin/config/metadata/
